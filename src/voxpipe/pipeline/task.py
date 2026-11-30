@@ -114,7 +114,9 @@ class PipelineTask:
     def add_error_handler(self, handler: ErrorHandler) -> None:
         """Call ``handler`` for every ``ErrorFrame`` that reaches the task.
 
-        Handlers run inline in the reporting processor's system lane: keep them short.
+        Each call runs as its own background task, so a slow handler never holds up the
+        pipeline. ``run()`` waits up to ``cancel_timeout`` for pending handlers before it
+        returns, then cancels any still running.
         """
         self._error_handlers.append(handler)
 
@@ -180,8 +182,7 @@ class PipelineTask:
             raise
         finally:
             await cancel_and_wait(feeder)
-            for task in list(self._background):
-                await cancel_and_wait(task)
+            await self._drain_background()
             await self._pipeline.cleanup()
             self._finished = True
             self._log.debug("finished with {} error(s)", len(self._errors))
@@ -205,15 +206,29 @@ class PipelineTask:
             frame.processor,
             frame.error,
         )
+        # Nothing here is awaited: we are running inside a processor's system lane.
+        # A slow handler would hold up every later system frame, and cancel() waits
+        # for a CancelFrame that has to pass through this very lane.
         for handler in self._error_handlers:
-            try:
-                await handler(frame)
-            except Exception:
-                self._log.exception("error handler failed")
+            self._spawn(self._run_handler(handler, frame))
         if frame.fatal:
-            # Not awaited: we are running inside a processor's system lane, and
-            # cancel() waits for a CancelFrame that must pass through that same lane.
             self._spawn(self.cancel())
+
+    async def _run_handler(self, handler: ErrorHandler, frame: ErrorFrame) -> None:
+        try:
+            await handler(frame)
+        except Exception:
+            self._log.exception("error handler failed")
+
+    async def _drain_background(self) -> None:
+        """Let pending handlers finish (bounded by ``cancel_timeout``), then cancel the rest."""
+        pending = set(self._background)
+        if pending:
+            _, still_running = await asyncio.wait(pending, timeout=self._cancel_timeout)
+            if still_running:
+                self._log.warning("cancelling {} background task(s)", len(still_running))
+            for task in still_running:
+                await cancel_and_wait(task)
 
     def _spawn(self, coro: Awaitable[None]) -> None:
         async def wrapper() -> None:

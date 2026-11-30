@@ -10,6 +10,7 @@ from voxpipe.frames import (
     Frame,
     StartFrame,
     TextFrame,
+    UserStartedSpeakingFrame,
 )
 from voxpipe.pipeline import Pipeline, PipelineParams, PipelineTask
 from voxpipe.processors import FrameDirection, FrameProcessor, ProcessorState
@@ -227,3 +228,47 @@ async def test_failing_error_handler_does_not_break_the_task() -> None:
 
     assert len(task.errors) == 1
     assert out.types[-1] is EndFrame
+
+
+async def test_slow_error_handler_does_not_block_later_system_frames() -> None:
+    # The ErrorFrame reaches the task through `relay`'s system lane. A handler run
+    # inline there would hold that lane, delaying every later system frame.
+    started, release = asyncio.Event(), asyncio.Event()
+    handled: list[ErrorFrame] = []
+
+    async def slow_handler(frame: ErrorFrame) -> None:
+        started.set()
+        await release.wait()
+        handled.append(frame)
+
+    task, out = make_task(FrameProcessor(name="relay"), Faulty())
+    task.add_error_handler(slow_handler)
+    running = asyncio.create_task(task.run())
+    await task.queue_frame(TextFrame("bad"))
+    async with asyncio.timeout(WAIT_TIMEOUT):
+        await started.wait()
+
+    await task.queue_frame(UserStartedSpeakingFrame())
+    await out.wait_for(UserStartedSpeakingFrame)  # not stuck behind the handler
+    assert handled == []
+
+    release.set()
+    await task.stop_when_done()
+    async with asyncio.timeout(WAIT_TIMEOUT):
+        await running
+    assert handled == task.errors
+
+
+async def test_pending_error_handlers_finish_before_run_returns() -> None:
+    handled: list[ErrorFrame] = []
+
+    async def handler(frame: ErrorFrame) -> None:
+        await asyncio.sleep(0)
+        handled.append(frame)
+
+    task, _ = make_task(Faulty())
+    task.add_error_handler(handler)
+    await task.queue_frames([TextFrame("bad"), TextFrame("bad")])
+    await task.stop_when_done()
+    await run_bounded(task)
+    assert len(handled) == 2
