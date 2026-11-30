@@ -227,11 +227,10 @@ Base for routers (D2). Overrides `setup/cleanup` to no-ops (no lanes) and `queue
 class Pipeline(PassThroughProcessor):
     def __init__(self, processors: Sequence[FrameProcessor], *, name: str | None = None)
     @property processors -> list[FrameProcessor]            # direct children
-    def flatten(self) -> list[FrameProcessor]               # recursive, for setup/cleanup
-    async def setup(self) / cleanup(self)                   # delegate to children
+    async def setup(self) / cleanup(self)                   # delegate to children (recurses via nesting)
 ```
 
-Construction: `_source = _PipelineSource(self)`, `_sink = _PipelineSink(self)`; link `_source → p1 → … → pn → _sink`. Empty list allowed (source links to sink).
+Construction: `_source = _PipelineSource(self)`, `_sink = _PipelineSink(self)`; link `_source → p1 → … → pn → _sink`. Empty list allowed (source links to sink). A processor can belong to only one pipeline: `link` raises `ValueError` on reuse.
 
 Routing:
 
