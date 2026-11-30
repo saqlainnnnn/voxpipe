@@ -77,6 +77,7 @@ class FrameProcessor:
         self._data_queue: asyncio.Queue[_QueueItem] = asyncio.Queue()
         self._system_task: asyncio.Task[None] | None = None
         self._data_task: asyncio.Task[None] | None = None
+        self._pending_interruptions = 0
         self._log = logger.bind(processor=self._name)
 
     def __repr__(self) -> str:
@@ -135,11 +136,18 @@ class FrameProcessor:
     async def queue_frame(
         self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM
     ) -> None:
-        """Hand ``frame`` to this processor. Never waits for it to be processed."""
+        """Hand ``frame`` to this processor. Never waits for it to be processed.
+
+        An ``InterruptionFrame`` flushes the data queue *here*, synchronously, so only
+        frames queued before it are dropped. Anything queued after it, even before the
+        system lane gets to run, is kept.
+        """
         is_system = isinstance(frame, SystemFrame)
         if self._state is ProcessorState.CLOSED or (self._state in _FINISHED and not is_system):
             self._log.debug("dropping {} in state {}", frame.name, self._state.name)
             return
+        if isinstance(frame, InterruptionFrame) and self._state is ProcessorState.RUNNING:
+            self._begin_interruption()
         queue = self._system_queue if is_system else self._data_queue
         queue.put_nowait((frame, direction))
 
@@ -181,6 +189,7 @@ class FrameProcessor:
     async def on_interruption(self, frame: InterruptionFrame) -> None:
         """Called after in-flight and queued work has been discarded; the processor keeps running.
 
+        Runs *before* the data lane restarts, so no new frame is processed until it returns.
         Extend this to abort work held outside the data lane (streams, buffers, playback).
         """
 
@@ -229,16 +238,29 @@ class FrameProcessor:
     async def _handle_interruption(
         self, frame: InterruptionFrame, direction: FrameDirection
     ) -> None:
-        if self._state is ProcessorState.RUNNING:
-            await cancel_and_wait(self._data_task)
-            kept = [item for item in _drain(self._data_queue) if isinstance(item[0], EndFrame)]
-            self._data_queue = asyncio.Queue()
-            for item in kept:  # losing EndFrame would make graceful stop hang
-                self._data_queue.put_nowait(item)
-            self._start_data_task()
+        # The queue was already flushed in queue_frame (see _begin_interruption).
+        if self._pending_interruptions:
+            self._pending_interruptions -= 1
+            await cancel_and_wait(self._data_task)  # the frame that was in flight
             self._log.debug("interrupted")
             await self._call_safely(self.on_interruption, frame)
+            # With another interruption still pending, its handler restarts the lane;
+            # restarting now would let us start frames that interruption must cancel.
+            if not self._pending_interruptions and self._state is ProcessorState.RUNNING:
+                self._start_data_task()
         await self.push_frame(frame, direction)
+
+    def _begin_interruption(self) -> None:
+        """Synchronous part of an interruption, run inside ``queue_frame``."""
+        self._pending_interruptions += 1
+        # Stop the data task from picking up anything new. This only *requests*
+        # cancellation; _handle_interruption waits for it to finish.
+        task = self._data_task
+        if task is not None and task is not asyncio.current_task():
+            task.cancel()
+        kept = [item for item in _drain(self._data_queue) if isinstance(item[0], EndFrame)]
+        for item in kept:  # losing EndFrame would make graceful stop hang
+            self._data_queue.put_nowait(item)
 
     # ── data lane ──────────────────────────────────────────────────────────
 
