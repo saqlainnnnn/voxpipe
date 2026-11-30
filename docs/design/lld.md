@@ -25,7 +25,8 @@ src/voxpipe/
 ├── transports/ services/ audio/   # empty in Phase 1
 └── utils/
     ├── __init__.py
-    └── ids.py               # monotonically increasing id generator
+    ├── ids.py               # monotonically increasing id generator
+    └── tasks.py             # cancel_and_wait()
 ```
 
 pyright `strict` for `frames/`, `processors/`, `pipeline/`; `standard` elsewhere.
@@ -214,7 +215,7 @@ async def _safe(fn, *args):
 - I1. Data/control frames are passed to `process_frame` in arrival order, one at a time.
 - I2. A system frame is never blocked behind a data frame (separate lane + task).
 - I3. `_cancel_data_task()` is only ever called from the system task, so it never cancels the task running it.
-- I4. No lane task outlives `cleanup()`. `_cancel_and_wait` re-raises `CancelledError` only when the *caller* is being cancelled (`current_task().cancelling()`), so cancelling a lane never swallows an outer cancellation.
+- I4. No lane task outlives `cleanup()`. `utils.tasks.cancel_and_wait` re-raises `CancelledError` only if the *caller* was cancelled **during** the wait (`current_task().cancelling()` grew). Comparing against the count before the wait matters: `PipelineTask.run()` handles its own cancellation and then cleans up; a plain `cancelling() > 0` check would abort that cleanup halfway.
 - I6. The system lane lives from `setup()` to `cleanup()`. After STOPPED/CANCELLED it only forwards, so errors from processors further down still reach the task and a late `CancelFrame` still reaches a stuck processor.
 - I5. A lane never dies from an `Exception`; only `CancelledError` ends it.
 
@@ -255,7 +256,7 @@ class PipelineParams:
 type ErrorHandler = Callable[[ErrorFrame], Awaitable[None]]
 
 class PipelineTask:
-    def __init__(self, pipeline: FrameProcessor, *, params: PipelineParams = PipelineParams(),
+    def __init__(self, pipeline: FrameProcessor, *, params: PipelineParams | None = None,
                  cancel_timeout: float = 5.0) -> None
     async def queue_frame(self, frame: Frame) -> None
     async def queue_frames(self, frames: Iterable[Frame]) -> None
@@ -279,8 +280,8 @@ _TaskSource(PassThrough) ─▶ pipeline ─▶ _TaskSink(PassThrough)
 ```python
 async def run():
     await pipeline.setup()
+    await _source.queue_frame(StartFrame(**params))     # before the feeder exists: always first
     feeder = create_task(_feed())                       # _input_queue → _source.queue_frame
-    await _source.queue_frame(StartFrame(**params))
     try:
         await _done.wait()
     except asyncio.CancelledError:                      # run() itself was cancelled
@@ -289,15 +290,17 @@ async def run():
         feeder.cancel(); await pipeline.cleanup(); finished = True
 
 async def cancel():
-    if _cancelling: return
+    if _finished or _cancelling: return
     _cancelling = True
+    if not _ran: _done.set(); return                    # run() will return without starting
     await _source.queue_frame(CancelFrame())            # system lane: bypasses _input_queue
     try: async with asyncio.timeout(cancel_timeout): await _done.wait()
     except TimeoutError: log.warning("cancel timed out; forcing cleanup"); _done.set()
 
 async def _on_error(frame):
     errors.append(frame); for h in handlers: await h(frame)  (handler exceptions logged)
-    if frame.fatal: create_task(cancel())
+    if frame.fatal: create_task(cancel())   # NOT awaited: we are inside a processor's system
+                                            # lane, and the CancelFrame must pass through it
 ```
 
 Frames queued before `run()` sit in `_input_queue`; StartFrame is pushed directly so it always arrives first.
@@ -310,7 +313,7 @@ class PipelineRunner:
     async def run(self, task: PipelineTask) -> None
 ```
 
-- Installs `loop.add_signal_handler(SIGINT|SIGTERM, _on_signal)`; removes them in `finally`.
+- Installs `loop.add_signal_handler(SIGINT|SIGTERM, _on_signal)`; removes them in `finally` and then **restores the previous Python-level handlers**. `remove_signal_handler` alone resets to the default, which would silently drop `asyncio.run`'s own SIGINT handler.
 - First signal → `create_task(task.cancel())` (reference kept). Second signal → log and raise `KeyboardInterrupt` into the loop (force exit).
 - On platforms without `add_signal_handler` (Windows), logs a warning and runs without it.
 
@@ -410,13 +413,12 @@ async def run_test(
     frames_to_send: Sequence[Frame | tuple[Frame, FrameDirection]],
     expected_down: Sequence[type[Frame]],
     expected_up: Sequence[type[Frame]] = (),
-    send_end_frame: bool = True,
     ignore_lifecycle: bool = True,     # strip StartFrame/EndFrame from captured lists
     timeout: float = 2.0,
 ) -> tuple[list[Frame], list[Frame]]   # (captured_down, captured_up) for content asserts
 ```
 
-Wiring: `PipelineTask(Pipeline([processor]))` with capture hooks on the task source (upstream) and sink (downstream). Upstream-direction inputs are injected at the sink side. Type comparison uses exact `type(f) is t`.
+Wiring: `PipelineTask(Pipeline([before, processor, after]))`, where `before`/`after` are forwarding `Capture`s that record upstream/downstream frames respectively, so no test-only hooks exist in production code. Frames are pushed in order after `StartFrame` is seen (upstream ones from `after`), then `stop_when_done()` drains everything. Type comparison is exact.
 
 | Test file | Cases |
 |---|---|
@@ -425,7 +427,9 @@ Wiring: `PipelineTask(Pipeline([processor]))` with capture hooks on the task sou
 | `test_interruptions.py` | **interruption clears the queue**; in-flight frame cancelled; `on_interruption` hook called; processor keeps working after |
 | `test_pipeline.py` | routing both directions; **nested pipelines**; empty pipeline; no extra tasks created by routers |
 | `test_pipeline_task.py` | StartFrame first even if frames queued before `run`; `stop_when_done`; `cancel`; cancel timeout; fatal error cancels; error handlers called; `run()` cancelled externally |
-| `test_runner.py` | SIGINT to own pid → task cancelled (skipped on Windows) |
+| `test_runner.py` | SIGINT/SIGTERM to own pid → task cancelled; previous handlers restored; `handle_signals=False`; second signal → `KeyboardInterrupt` (skipped on Windows) |
+| `test_tasks_utils.py` | `cancel_and_wait`, incl. the earlier-cancellation regression |
+| `test_run_test.py` | the harness itself catches wrong sequences |
 
 All tests: `pytest-asyncio` auto mode + `pytest-timeout` (default 5 s).
 

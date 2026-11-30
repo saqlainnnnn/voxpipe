@@ -1,27 +1,49 @@
-"""Test helpers: capturing endpoints and a harness that wires a processor between them."""
+"""Test helpers.
+
+- ``Capture``: a lane-less processor that records frames (and optionally forwards them).
+- ``harness``: wires one processor between two captures, without a PipelineTask.
+- ``run_test``: runs one processor inside a real PipelineTask and asserts frame types.
+"""
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
-from voxpipe.frames import Frame, StartFrame
+from voxpipe.frames import EndFrame, Frame, StartFrame
+from voxpipe.pipeline import Pipeline, PipelineTask
 from voxpipe.processors import FrameDirection, FrameProcessor, PassThroughProcessor
 
 WAIT_TIMEOUT = 1.0
 
 
 class Capture(PassThroughProcessor):
-    """Records every frame that reaches it, in arrival order, and never forwards."""
+    """Records frames that reach it, in arrival order.
 
-    def __init__(self, *, name: str | None = None) -> None:
+    By default it is an endpoint: records everything, forwards nothing. With
+    ``forward=True`` it can sit inside a pipeline; ``direction`` then limits recording
+    to frames travelling that way, while every frame is still forwarded.
+    """
+
+    def __init__(
+        self,
+        *,
+        name: str | None = None,
+        forward: bool = False,
+        direction: FrameDirection | None = None,
+    ) -> None:
         super().__init__(name=name)
         self.frames: list[Frame] = []
+        self._forward = forward
+        self._direction = direction
         self._arrived = asyncio.Event()
 
     async def route(self, frame: Frame, direction: FrameDirection) -> None:
-        self.frames.append(frame)
-        self._arrived.set()
+        if self._direction in (None, direction):
+            self.frames.append(frame)
+            self._arrived.set()
+        if self._forward:
+            await self.push_frame(frame, direction)
 
     @property
     def types(self) -> list[type[Frame]]:
@@ -67,3 +89,53 @@ async def harness(processor: FrameProcessor, *, start: bool = True) -> AsyncIter
         yield h
     finally:
         await processor.cleanup()
+
+
+_LIFECYCLE = (StartFrame, EndFrame)
+
+type FrameToSend = Frame | tuple[Frame, FrameDirection]
+
+
+async def run_test(
+    processor: FrameProcessor,
+    *,
+    frames_to_send: Sequence[FrameToSend],
+    expected_down: Sequence[type[Frame]],
+    expected_up: Sequence[type[Frame]] = (),
+    ignore_lifecycle: bool = True,
+) -> tuple[list[Frame], list[Frame]]:
+    """Run ``processor`` in a real PipelineTask and assert the frame types it emits.
+
+    Frames are sent in order after the pipeline has started; a bare frame goes
+    downstream, ``(frame, FrameDirection.UPSTREAM)`` is injected from the sink side.
+    An ``EndFrame`` is then queued and the task runs to completion. ``StartFrame`` and
+    ``EndFrame`` are left out of the comparison unless ``ignore_lifecycle`` is false.
+
+    Returns ``(frames_out_downstream, frames_out_upstream)`` for content assertions.
+    """
+    before = Capture(name="before", forward=True, direction=FrameDirection.UPSTREAM)
+    after = Capture(name="after", forward=True, direction=FrameDirection.DOWNSTREAM)
+    task = PipelineTask(Pipeline([before, processor, after]))
+
+    async with asyncio.timeout(WAIT_TIMEOUT * 2):
+        running = asyncio.create_task(task.run())
+        try:
+            await after.wait_for(StartFrame)
+            for item in frames_to_send:
+                frame, direction = (
+                    item if isinstance(item, tuple) else (item, FrameDirection.DOWNSTREAM)
+                )
+                entry = before if direction is FrameDirection.DOWNSTREAM else after
+                await entry.push_frame(frame, direction)
+            await task.stop_when_done()
+            await running
+        finally:
+            running.cancel()
+
+    def keep(frames: list[Frame]) -> list[Frame]:
+        return [f for f in frames if not (ignore_lifecycle and isinstance(f, _LIFECYCLE))]
+
+    down, up = keep(after.frames), keep(before.frames)
+    assert [type(f) for f in down] == list(expected_down), "downstream frames differ"
+    assert [type(f) for f in up] == list(expected_up), "upstream frames differ"
+    return down, up
