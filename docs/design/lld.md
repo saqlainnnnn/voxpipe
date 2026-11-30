@@ -133,7 +133,6 @@ _system_queue: asyncio.Queue[_Item]
 _data_queue:   asyncio.Queue[_Item]
 _system_task:  asyncio.Task[None] | None
 _data_task:    asyncio.Task[None] | None
-_start_frame:  StartFrame | None           # kept so subclasses can read params
 _log = logger.bind(processor=self.name)
 ```
 
@@ -141,9 +140,10 @@ _log = logger.bind(processor=self.name)
 
 ```python
 async def queue_frame(frame, direction):
-    if state in (STOPPED, CANCELLED, CLOSED):
-        log.debug("dropping {} after stop", frame.name); return
-    lane = _system_queue if isinstance(frame, SystemFrame) else _data_queue
+    is_system = isinstance(frame, SystemFrame)
+    if state is CLOSED or (state in (STOPPED, CANCELLED) and not is_system):
+        log.debug("dropping {} in state {}", frame.name, state); return
+    lane = _system_queue if is_system else _data_queue
     lane.put_nowait((frame, direction))
 
 async def push_frame(frame, direction):
@@ -155,15 +155,16 @@ async def push_frame(frame, direction):
 async def _system_loop():
     while True:
         frame, direction = await _system_queue.get()
+        if state in (STOPPED, CANCELLED):           # finished: transparent for system frames
+            await push_frame(frame, direction); continue
         match frame:
             case StartFrame():        await _handle_start(frame, direction)
-            case CancelFrame():       await _handle_cancel(frame, direction); return
+            case CancelFrame():       await _handle_cancel(frame, direction)
             case InterruptionFrame(): await _handle_interruption(frame, direction)
             case _:                   await _safe(process_frame, frame, direction)
 
 async def _handle_start(frame, direction):
     if state is not READY: log.warning("duplicate StartFrame"); return
-    _start_frame = frame
     try: await on_start(frame)
     except Exception as e: await push_error(str(e), exception=e, fatal=True); return
     state = RUNNING
@@ -195,8 +196,7 @@ async def _data_loop():
             state = STOPPING                # interruptions now only forward
             await _safe(on_stop, frame)
             await push_frame(frame, direction)
-            state = STOPPED
-            _system_task.cancel()           # nothing more to do; cleanup() awaits it
+            state = STOPPED                 # system lane keeps running until cleanup()
             return
         await _safe(process_frame, frame, direction)
 
@@ -214,11 +214,12 @@ async def _safe(fn, *args):
 - I1. Data/control frames are passed to `process_frame` in arrival order, one at a time.
 - I2. A system frame is never blocked behind a data frame (separate lane + task).
 - I3. `_cancel_data_task()` is only ever called from the system task, so it never cancels the task running it.
-- I4. No lane task outlives `cleanup()`.
+- I4. No lane task outlives `cleanup()`. `_cancel_and_wait` re-raises `CancelledError` only when the *caller* is being cancelled (`current_task().cancelling()`), so cancelling a lane never swallows an outer cancellation.
+- I6. The system lane lives from `setup()` to `cleanup()`. After STOPPED/CANCELLED it only forwards, so errors from processors further down still reach the task and a late `CancelFrame` still reaches a stuck processor.
 - I5. A lane never dies from an `Exception`; only `CancelledError` ends it.
 
 ### 3.6 PassThroughProcessor
-Base for routers (D2). Overrides `setup/cleanup` to no-ops (no lanes) and `queue_frame` to call an abstract `async def route(frame, direction)` directly. Its `state` mirrors the last lifecycle frame seen, for diagnostics only.
+Base for routers (D2). Overrides `setup/cleanup` to no-ops (no lanes) and `queue_frame` to call an abstract `async def route(frame, direction)` directly. Its `state` only reflects `setup()` (READY) and `cleanup()` (CLOSED).
 
 ## 4. Pipeline
 
@@ -382,7 +383,9 @@ sequenceDiagram
 |---|---|
 | Data frame before StartFrame | Waits in data queue; processed after start. |
 | Second StartFrame | Warning, ignored, not forwarded. |
-| Frame after EndFrame/Cancel | Dropped at `queue_frame` with debug log. |
+| Data/control frame after EndFrame/Cancel | Dropped at `queue_frame` with debug log. |
+| System frame after EndFrame/Cancel | Forwarded unprocessed (I6). |
+| Any frame after `cleanup()` | Dropped. |
 | `on_start` raises | Fatal `ErrorFrame` upstream; processor stays READY; task cancels. |
 | Interruption before start / after stop | Just forwarded. |
 | Interruption while EndFrame is queued | EndFrame survives the flush and is re-queued, so graceful stop still completes. |

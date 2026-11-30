@@ -108,6 +108,8 @@ A processor may push in either direction; frames it does not handle are forwarde
 - **CancelFrame** (system): cancel the data task immediately, drop queued frames, run `on_cancel`, forward.
 - **InterruptionFrame** (system): cancel the data task, drop queued data/control (**except a queued `EndFrame`**, which is kept so graceful stop can't be lost), recreate queue, restart data task, run `on_interruption` hook, forward. Processor stays RUNNING. Once a processor has begun its `EndFrame` handling, interruptions are only forwarded.
 
+A STOPPED or CANCELLED processor drops data but stays *transparent* to system frames, so errors from later stages still reach the task.
+
 Lifecycle frames are handled **by the framework** and auto-forwarded; subclasses customise via hooks (see D3).
 
 ### 5.3 Task lifecycle
