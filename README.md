@@ -146,5 +146,5 @@ CI runs the same checks on every pull request.
 ## Roadmap
 
 1. ✅ **Core engine:** frames, processors, pipelines, task, runner.
-2. **Local voice loop:** local audio transport, Silero VAD, Deepgram STT (streaming WebSocket), an OpenAI-compatible LLM (streaming), Cartesia TTS (streaming WebSocket), and context aggregators.
+2. **Local voice loop (in design):** local audio transport, Silero VAD, Deepgram Nova-3 STT (streaming WebSocket), an OpenAI-compatible LLM (Groq by default), Sarvam Bulbul TTS (streaming WebSocket), and context aggregators. See [HLD Part II](docs/design/hld.md#part-ii--local-voice-loop-phase-2).
 3. **Interruptions:** barge-in that cancels in-flight LLM and TTS work, flushes queues, stops playback, and keeps only the text that was actually spoken in the conversation context.

@@ -27,6 +27,16 @@ Run all three before every commit. Never move on with red tests or lint.
 - Never push to `main`. Each step gets its own feature branch (stacked on the previous one if that PR is not merged yet). Push only the branch; the maintainer opens, reviews and merges PRs.
 - Examples live in `examples/` and are run as subprocesses by `tests/test_examples.py`. Keep README snippets runnable.
 
+## Phase 2 conventions
+
+- **Lanes or not:** processors that await I/O (transports, services) are normal two-lane processors. Processors that only update state (aggregators, observers) are lane-less `PassThroughProcessor`s (HLD D19).
+- **Providers sit behind base classes** (`STTService`, `LLMService`, `TTSService`). The pipeline only depends on those, and swapping a provider is a one-line constructor change. The LLM service is OpenAI-compatible: switch providers with `base_url`. We implement provider wire protocols ourselves (HLD D10).
+- **Secrets and config:** the library never reads environment variables. Only `examples/` load `.env` (`python-dotenv`). `.env.example` is committed and `.env` is git-ignored. Keys: `DEEPGRAM_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`.
+- **Live tests:** mark them `@pytest.mark.live` and skip them when the needed key is missing. They are excluded by default (`-m "not live"`) and never run in CI. Run them with `uv run pytest -m live`, sparingly, since free credits are small (Sarvam ₹100).
+- **Unit tests use fakes only:** local fake WebSocket servers (`websockets.serve` on 127.0.0.1:0), `httpx.MockTransport` for the LLM, `MemoryTransport` with a fake clock for audio, and committed WAV fixtures for VAD.
+- **Threads:** only `LocalAudioTransport`'s PortAudio callback runs off the loop. It copies bytes and calls `loop.call_soon_threadsafe`, nothing else. `sounddevice` is imported lazily.
+- **Demos need headphones** until Phase 3 adds echo handling.
+
 ## Architecture (summary of HLD)
 
 - **Frame families decide scheduling.** `SystemFrame` goes on the system lane and overtakes queued work. `DataFrame` and `ControlFrame` share the data lane in strict FIFO order.
@@ -44,5 +54,5 @@ Run all three before every commit. Never move on with red tests or lint.
 ## Roadmap
 
 1. Core engine (done)
-2. Local voice loop (next): local audio transport, Silero VAD, Deepgram STT, OpenAI-compatible LLM, Cartesia TTS, context aggregators
+2. Local voice loop (in progress): local audio transport, Silero VAD, Deepgram Nova-3 STT, Groq via the OpenAI-compatible LLM service, Sarvam Bulbul TTS, context aggregators. Design: HLD/LLD Part II.
 3. Interruptions: barge-in that cancels in-flight LLM/TTS work, flushes queues, stops playback, and keeps only text that was actually spoken in the context

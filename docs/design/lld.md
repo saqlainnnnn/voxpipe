@@ -1,6 +1,9 @@
-# voxpipe — Low-Level Design (Phase 1)
+# voxpipe — Low-Level Design (Phases 1–2)
 
-> Status: **Accepted** · Read [hld.md](hld.md) first. Decision IDs (D1…) refer to HLD §6.
+> Status: Part I (Phase 1) **Accepted** · Part II (Phase 2, §12–§24) **Draft for review**.
+> Read [hld.md](hld.md) first. Decision IDs (D1…) refer to HLD §6 and §23.
+
+# Part I — Core engine (Phase 1)
 
 ## 1. Module layout
 
@@ -461,3 +464,457 @@ All tests: `pytest-asyncio` auto mode + `pytest-timeout` (default 5 s).
 - `pyproject.toml`: `requires-python = ">=3.12"`, deps `loguru`; dev group `pytest`, `pytest-asyncio`, `pytest-timeout`, `ruff`, `pyright`.
 - ruff: `line-length = 100`, rules `E,F,I,B,UP,SIM,ASYNC,RUF`.
 - CI (`.github/workflows/ci.yml`): `astral-sh/setup-uv` → `uv sync` → `ruff check` → `ruff format --check` → `pyright` → `pytest`.
+
+---
+
+# Part II — Local voice loop (Phase 2)
+
+Protocol details marked ⓥ come from provider docs (Dec 2026). They are re-checked against the live docs when each service is implemented.
+
+## 12. Module layout (Phase 2 additions)
+
+```
+src/voxpipe/
+├── frames/
+│   ├── system.py        + BotStartedSpeakingFrame, BotStoppedSpeakingFrame, MetricsFrame;
+│   │                      UserStoppedSpeakingFrame gains speech_ended_at
+│   ├── data.py          + TTSTextFrame, LLMContextFrame
+│   ├── metrics.py       MetricsData, TTFBMetricsData, ProcessingMetricsData, LatencyMetricsData
+│   └── context.py       LLMContext (pure data: no voxpipe imports, avoids cycles)
+├── audio/
+│   ├── pcm.py           pcm16_to_float32, float32_to_pcm16, rms, chunk_bytes
+│   ├── resampler.py     StreamResampler (soxr)
+│   ├── chunker.py       AudioChunker (fixed-size re-chunking)
+│   └── vad/
+│       ├── analyzer.py  VADParams, VADState, VADEvent, VADAnalyzer (state machine)
+│       ├── silero.py    SileroVADAnalyzer (onnxruntime)
+│       └── data/silero_vad.onnx   (vendored, MIT; see NOTICE)
+├── transports/
+│   ├── base.py          TransportParams, BaseTransport, BaseInputTransport, BaseOutputTransport
+│   ├── memory.py        MemoryTransport
+│   └── local.py         LocalAudioTransport (sounddevice, imported lazily)
+├── services/
+│   ├── base.py          AIService, STTService, LLMService, TTSService
+│   ├── websocket.py     ReconnectingWebSocket
+│   ├── deepgram.py      DeepgramSTTService
+│   ├── openai.py        OpenAILLMService (Groq, Ollama, … via base_url)
+│   └── sarvam.py        SarvamTTSService
+├── processors/
+│   ├── aggregators.py   LLMUserAggregator, LLMAssistantAggregator, SentenceAggregator
+│   └── metrics.py       TurnLatencyObserver
+└── utils/
+    └── clock.py         Clock protocol, LoopClock
+```
+
+**Dependencies.** Core adds `numpy` and `soxr`. Optional extras: `vad` (`onnxruntime`), `local` (`sounddevice`), `deepgram` / `sarvam` (`websockets`), `openai` (`openai`), and `all`. The dev group installs `all` plus `python-dotenv`.
+
+**Pyright.** Strict mode extends to `audio/`, `transports/base.py`, `transports/memory.py`, `services/base.py`, `services/websocket.py` and `processors/`. Provider modules and `transports/local.py` (untyped third-party libraries) stay in standard mode.
+
+## 13. Frames (additions)
+
+| Frame | Family | Fields | Notes |
+|---|---|---|---|
+| `UserStoppedSpeakingFrame` | System | `speech_ended_at: float \| None = None` | Loop time of the last voiced audio; the VAD sets it. |
+| `BotStartedSpeakingFrame` | System | — | Pushed by the output transport, both directions (D18). |
+| `BotStoppedSpeakingFrame` | System | — | Same. |
+| `MetricsFrame` | System | `data: list[MetricsData]` | Pushed downstream; reaches the task's metrics handlers. |
+| `TTSTextFrame` | Data | `text: str` | Text whose audio precedes it in the stream. Sibling of `TextFrame` (D16). |
+| `LLMContextFrame` | Data | `context: LLMContext` | "Run the LLM on this context." |
+
+```python
+# frames/metrics.py
+@dataclass(frozen=True, kw_only=True)
+class MetricsData:              processor: str; model: str | None = None
+class TTFBMetricsData(MetricsData):       value: float   # seconds
+class ProcessingMetricsData(MetricsData): value: float   # seconds
+class LatencyMetricsData(MetricsData):    name: str; value: float
+
+# frames/context.py
+class LLMContext:
+    def __init__(self, messages: list[dict[str, Any]] | None = None) -> None
+    @property messages -> list[dict[str, Any]]            # a copy
+    def add_message(self, role: Literal["system", "user", "assistant"], content: str) -> None
+    def add_user(self, text: str) / add_assistant(self, text: str) -> None
+    # Consecutive same-role messages are merged (keeps the list valid for strict
+    # OpenAI-compatible servers if, e.g., two user turns land without a reply in between).
+```
+
+## 14. Audio utilities
+
+```python
+# audio/pcm.py   (PCM16 = signed 16-bit little-endian, mono unless stated)
+def pcm16_to_float32(audio: bytes) -> npt.NDArray[np.float32]        # [-1.0, 1.0)
+def float32_to_pcm16(samples: npt.NDArray[np.float32]) -> bytes      # clips to [-1, 1]
+def rms(audio: bytes) -> float                                       # 0..1, for VAD min_volume
+def chunk_bytes(sample_rate: int, ms: int = 20, channels: int = 1) -> int  # 16k/20ms → 640
+
+# audio/resampler.py
+class StreamResampler:
+    def __init__(self, in_rate: int, out_rate: int, *, quality: str = "HQ") -> None
+    def process(self, audio: bytes) -> bytes      # stateful; identity fast path if rates equal
+    def flush(self) -> bytes                      # drain the filter tail (end of stream)
+    def reset(self) -> None                       # drop state (interruption)
+
+# audio/chunker.py
+class AudioChunker:
+    def __init__(self, chunk_size: int) -> None                    # in bytes
+    def push(self, audio: bytes) -> list[bytes]                    # complete chunks only
+    def flush(self, *, pad: bool = True) -> bytes | None           # remainder, zero-padded
+    def reset(self) -> None
+```
+
+## 15. VAD
+
+```python
+class VADState(enum.Enum): QUIET, STARTING, SPEAKING, STOPPING
+class VADEvent(enum.Enum): STARTED, STOPPED
+
+@dataclass(frozen=True, kw_only=True)
+class VADParams:
+    confidence: float = 0.7
+    start_secs: float = 0.2
+    stop_secs: float = 0.6          # D15
+    min_volume: float = 0.0         # rms gate; 0 disables
+
+class VADAnalyzer(ABC):
+    def __init__(self, *, sample_rate: int, params: VADParams = VADParams()) -> None
+    @property @abstractmethod window_samples -> int          # Silero: 512 @ 16 kHz
+    @abstractmethod def voice_confidence(self, window: bytes) -> float
+    def analyze(self, audio: bytes) -> list[VADEvent]          # any length; buffers windows
+    @property state -> VADState
+    def reset(self) -> None
+```
+
+`analyze` splits the audio into windows and, for each, computes `voiced = confidence ≥ c and rms ≥ min_volume`. It then advances the state machine (HLD §15) using window counts: `start_windows = ceil(start_secs / window_secs)`, and the same for stop. It returns the events emitted for this batch, in order.
+
+**Silero.** An `onnxruntime.InferenceSession` on the vendored model, using the CPU provider with `intra_op_num_threads=1`. It keeps the recurrent `state` tensor and the last 64-sample context between windows, as the v5 model expects ⓥ. Supports 16 kHz and 8 kHz only. `reset()` zeroes the state.
+
+## 16. Transports
+
+```python
+@dataclass(frozen=True, kw_only=True)
+class TransportParams:
+    audio_in_enabled: bool = True
+    audio_out_enabled: bool = True
+    vad_analyzer: VADAnalyzer | None = None
+    output_prebuffer_ms: int = 60          # how far playback runs ahead of real time
+
+class BaseTransport(ABC):
+    def __init__(self, params: TransportParams, *, clock: Clock | None = None) -> None
+    def input(self) -> BaseInputTransport        # created once, cached
+    def output(self) -> BaseOutputTransport      # created once, cached
+    # connection lifecycle, refcounted across input/output:
+    async def _acquire(self, start: StartFrame) -> None   # first caller → connect()
+    async def _release(self) -> None                     # last caller  → disconnect()
+    @abstractmethod async def connect(self, start: StartFrame) -> None
+    @abstractmethod async def disconnect(self) -> None
+```
+
+### 16.1 BaseInputTransport (has lanes)
+
+```python
+class BaseInputTransport(FrameProcessor):
+    # called by the concrete transport, from the event loop (never from a device thread):
+    def feed_audio(self, audio: bytes, sample_rate: int) -> None    # non-blocking enqueue
+
+    on_start:  transport._acquire(); resampler(in_rate → audio_in_sample_rate);
+               chunker(20 ms); start _input_task
+    _input_task loop:
+        audio = await _raw.get(); audio = resampler.process(audio)
+        for chunk in chunker.push(audio):
+            if vad: for event in vad.analyze(chunk): await _on_vad_event(event)
+            await push_frame(InputAudioRawFrame(chunk, sample_rate=in_rate))
+    _on_vad_event(STARTED): push UserStartedSpeakingFrame;
+                            if start.allow_interruptions: push InterruptionFrame      (D17)
+    _on_vad_event(STOPPED): push UserStoppedSpeakingFrame(speech_ended_at=…)
+    on_stop / on_cancel: stop _input_task; transport._release()
+```
+
+VAD events are pushed **before** the audio chunk that completed them, and the `InterruptionFrame` right after `UserStartedSpeakingFrame`.
+
+### 16.2 BaseOutputTransport (has lanes, plus a player task)
+
+```python
+type _Item = bytes | tuple[Frame, FrameDirection]     # 20 ms chunk, or a frame to forward
+
+class BaseOutputTransport(FrameProcessor):
+    @abstractmethod async def write_audio(self, chunk: bytes) -> None   # must not block long
+    @abstractmethod async def clear_audio(self) -> None                 # drop device buffer
+
+    process_frame(frame, direction):
+        UPSTREAM            → push_frame(frame, UPSTREAM)              (never queued)
+        OutputAudioRawFrame → for c in chunker.push(resample(frame)): _playback.put(c)
+        other data/control  → if (tail := chunker.flush(pad=True)): _playback.put(tail)
+                              _playback.put((frame, direction))
+    _player loop:
+        item = await _playback.get()
+        chunk  → if not _speaking: _speaking = True; push BotStarted ↑↓; _next = clock.now()
+                 if clock.now() > _next + CHUNK: _next = clock.now()       # underrun: don't burst
+                 await clock.sleep_until(_next - prebuffer); await write_audio(chunk); _next += CHUNK
+        frame  → await push_frame(*item)
+                 if TTSStoppedFrame and _speaking: _speaking = False; push BotStopped ↑↓
+    on_interruption: cancel _player; _playback = new; chunker.reset(); resampler.reset()
+                     await clear_audio(); if _speaking: _speaking = False; push BotStopped ↑↓
+                     restart _player
+    on_stop:  _playback.put(_DRAINED marker) and wait for the player to reach it; stop _player
+    on_cancel: cancel _player; clear_audio()
+```
+
+`CHUNK` = 0.02 s. With `prebuffer = 60 ms`, the device ring buffer holds ≈ 3 chunks.
+
+### 16.3 MemoryTransport
+
+- `feed_input(audio: bytes, sample_rate: int)`: queues audio for the input side.
+- `output_audio() -> bytes`: everything written so far.
+- `written_at: list[float]`: clock time of each write, so tests can assert real-time pacing with `FakeClock`.
+
+### 16.4 LocalAudioTransport
+
+`LocalAudioTransport(params, *, input_device=None, output_device=None, device_rate=None)`.
+
+- `connect` opens one `sounddevice.RawStream` (duplex, int16, mono, blocksize = 20 ms at the device rate).
+- The callback runs on the PortAudio thread and does two things:
+  1. Calls `loop.call_soon_threadsafe(input.feed_audio, bytes(indata), rate)`.
+  2. Fills `outdata` from a `threading.Lock`-guarded `bytearray` ring buffer, with zeros on underrun.
+- `write_audio` appends to that ring buffer; `clear_audio` empties it.
+- Resampling between the device rate and the pipeline rates happens in the base classes.
+- `sounddevice` is imported inside `connect`, so importing the module never needs PortAudio.
+
+## 17. Services
+
+```python
+class AIService(FrameProcessor):
+    def __init__(self, *, model: str | None = None, name: str | None = None) -> None
+    def start_ttfb(self) -> None                 # no-op if already running
+    async def stop_ttfb(self) -> None            # pushes MetricsFrame([TTFBMetricsData]) once
+    def reset_ttfb(self) -> None                 # cancelled request: no metric
+
+class STTService(AIService):
+    @abstractmethod async def send_audio(self, audio: bytes) -> None
+    @abstractmethod async def finalize(self) -> None      # "user stopped: flush results now"
+    async def push_transcription(self, text: str, *, final: bool) -> None
+        # used by subclasses; stops the TTFB clock on the first final after UserStopped
+    process_frame: InputAudioRawFrame → send_audio (consumed, not forwarded)
+                   UserStoppedSpeakingFrame → start_ttfb(); finalize(); forward
+                   other → forward
+
+class LLMService(AIService):
+    @abstractmethod def stream_completion(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]
+    process_frame: LLMContextFrame / LLMMessagesFrame →
+                       push LLMFullResponseStartFrame; start_ttfb()
+                       async for token in stream_completion(...):
+                           stop_ttfb() on the first; push TextFrame(token)
+                       push LLMFullResponseEndFrame
+                   other → forward
+    # An interruption cancels the data task inside the `async for`; the stream's
+    # `async with` closes the HTTP response. No End frame is pushed (the assistant
+    # aggregator commits on the InterruptionFrame instead).
+
+class TTSService(AIService):
+    def __init__(self, *, sample_rate: int | None = None, ...)   # None → StartFrame's out rate
+    @abstractmethod def synthesize(self, text: str) -> AsyncIterator[bytes]   # PCM16 at sample_rate
+    process_frame:
+        LLMFullResponseStartFrame → _in_response = True; forward
+        TextFrame(text)           → if not _speaking: push TTSStartedFrame; _speaking = True
+                                    start_ttfb(); async for audio in synthesize(text):
+                                        stop_ttfb() on the first; push OutputAudioRawFrame
+                                    push TTSTextFrame(text)
+                                    if not _in_response: push TTSStoppedFrame; _speaking = False
+        LLMFullResponseEndFrame   → if _speaking: push TTSStoppedFrame; reset; forward
+        other                     → forward
+    on_interruption: _speaking = _in_response = False; reset_ttfb(); await reset_connection()
+```
+
+### 17.1 ReconnectingWebSocket
+
+```python
+class ReconnectingWebSocket:
+    def __init__(self, url: str, *, headers: Mapping[str, str],
+                 on_message: Callable[[str | bytes], Awaitable[None]],
+                 on_fatal: Callable[[Exception], Awaitable[None]],
+                 keepalive: tuple[float, str] | None = None,       # (interval_s, text message)
+                 max_retries: int = 5, backoff: tuple[float, float] = (0.25, 8.0),
+                 name: str) -> None
+    async def connect(self) -> None    # starts the receive and keepalive tasks
+    async def send(self, data: str | bytes) -> None   # waits for a reconnect in progress
+    async def reset(self) -> None      # close + reconnect (TTS after interruption)
+    async def close(self) -> None      # intentional; no reconnect
+    connected: bool
+```
+
+- **Receive loop:** `async for msg in ws: await on_message(msg)`.
+- **Unexpected close:** reconnect with exponential backoff and jitter. After `max_retries` it calls `on_fatal`, and the service pushes a fatal `ErrorFrame`.
+- The keepalive message is sent when nothing has been sent for `interval_s`.
+
+### 17.2 DeepgramSTTService ⓥ
+
+- **URL:** `wss://api.deepgram.com/v1/listen?model=nova-3&encoding=linear16&sample_rate=16000&channels=1&interim_results=true&punctuate=true&smart_format=true&language=en`.
+- **Auth header:** `Authorization: Token <key>`.
+- **Sending:**
+  - audio is sent as binary messages;
+  - `finalize()` sends `{"type": "Finalize"}`;
+  - keepalive sends `{"type": "KeepAlive"}` every 5 s;
+  - `on_stop` sends `{"type": "CloseStream"}`.
+- **Receiving:** a `Results` message → `push_transcription(alternatives[0].transcript, final=is_final)`. Empty transcripts are ignored. `Metadata`, `SpeechStarted` and `UtteranceEnd` are logged at TRACE.
+
+### 17.3 OpenAILLMService ⓥ
+
+```python
+OpenAILLMService(*, api_key: str, model: str, base_url: str | None = None,
+                 temperature: float | None = None, max_tokens: int | None = None,
+                 http_client: httpx.AsyncClient | None = None)       # tests inject MockTransport
+stream_completion: async with await client.chat.completions.create(model=…, messages=…, stream=True)
+                   as stream: async for chunk in stream: yield chunk.choices[0].delta.content or ""
+```
+
+Groq: `base_url="https://api.groq.com/openai/v1"`. Ollama: `"http://localhost:11434/v1"`. Swapping is configuration only.
+
+### 17.4 SarvamTTSService ⓥ
+
+- **URL:** `wss://api.sarvam.ai/text-to-speech/ws?model=bulbul:v3&send_completion_event=true`.
+- **Auth header:** `Api-Subscription-Key: <key>`.
+- **On connect:** send `{"type": "config", "data": {"language_code": "en-IN", "speaker": …, "speech_sample_rate": "24000", "output_audio_codec": "linear16", …}}`.
+- **`synthesize(text)`:**
+  1. Send `{"type": "text", "data": {"text": text}}` (≤ 500 characters per message; longer text is split), then `{"type": "flush"}`.
+  2. Read from the per-connection message queue: yield the base64-decoded `audio` messages until `{"type": "event", "data": {"event_type": "final"}}`.
+  3. An `{"type": "error"}` message raises, which becomes an `ErrorFrame`.
+- **Keepalive:** `{"type": "ping"}` every 20 s; the server closes idle connections after 60 s.
+- **`reset_connection()`** (after an interruption): `ReconnectingWebSocket.reset()` plus a fresh queue. Audio still in flight for the cancelled flush can then never leak into the next sentence.
+
+## 18. Aggregators (lane-less, D19)
+
+All three subclass `PassThroughProcessor` and override `route(frame, direction)`. They never await anything except `push_frame`, which is non-blocking, and they forward every frame they don't consume.
+
+### 18.1 LLMUserAggregator(context, *, transcript_timeout=0.5)
+
+State: `_parts: list[str]`, `_speaking`, `_turn_ended`, `_interim_pending`, `_timer: Task | None`.
+
+| Frame | Action |
+|---|---|
+| `UserStartedSpeakingFrame` | `_speaking = True; _turn_ended = False`; cancel `_timer` (a paused speaker continues the same turn) |
+| `TranscriptionFrame(final=False)` | `_interim_pending = bool(text)`; `_last_interim = text` |
+| `TranscriptionFrame(final=True)` | `_parts.append(text); _interim_pending = False`; `_maybe_commit()` |
+| `UserStoppedSpeakingFrame` | `_speaking = False; _turn_ended = True`; start `_timer(transcript_timeout)`; `_maybe_commit()` |
+| timer fires | if `_parts` or `_last_interim`: commit (falls back to the last interim if no final ever came) |
+
+- `_maybe_commit`: if `_turn_ended and _parts and not _interim_pending`, then commit.
+- `commit`: `context.add_user(" ".join(_parts))`, push `LLMContextFrame(context)` downstream, reset state, cancel the timer.
+- All transcription frames are consumed; speaking frames are forwarded.
+- `EndFrame` / `CancelFrame` cancel the timer.
+
+### 18.2 SentenceAggregator
+
+- `_buf: str`.
+- **`TextFrame`:** `_buf += text`, then emit every complete sentence. A sentence ends at `[.!?…]+["')\]]*` followed by whitespace, unless the word before the dot is a known abbreviation (`Mr Mrs Ms Dr St vs etc e.g i.e`). A dot between digits (`3.14`) is never a boundary, since no whitespace follows it. Each sentence is emitted as `TextFrame(sentence.strip())`.
+- **`LLMFullResponseStartFrame`:** clear `_buf` and forward.
+- **`LLMFullResponseEndFrame`:** emit the remainder if it isn't blank, then forward.
+- **`InterruptionFrame`:** clear `_buf` and forward.
+
+### 18.3 LLMAssistantAggregator(context)
+
+| Frame | Action |
+|---|---|
+| `LLMFullResponseStartFrame` | `_parts.clear()` |
+| `TTSTextFrame` | `_parts.append(text)` (its audio has played: D12) |
+| `LLMFullResponseEndFrame` | commit |
+| `InterruptionFrame` | commit (what was played so far), then forward |
+
+`commit` calls `context.add_assistant(" ".join(_parts))` if `_parts` isn't empty, then clears it. Every frame is forwarded.
+
+## 19. Metrics
+
+- `PipelineTask.add_metrics_handler(handler: Callable[[MetricsFrame], Awaitable[None]])`. When a `MetricsFrame` reaches the task sink, it is logged at DEBUG and each handler is spawned (as for errors).
+- **`TurnLatencyObserver`** (lane-less, placed last):
+  - on `UserStoppedSpeakingFrame`: stores `t_stop = clock.now()` and `t_end = frame.speech_ended_at`;
+  - on the first `BotStartedSpeakingFrame` after that, pushes `MetricsFrame` with `LatencyMetricsData("pipeline", now - t_stop)` and `("perceived", now - t_end)`, then logs both at INFO.
+
+## 20. Sequences
+
+### 20.1 One normal turn
+```mermaid
+sequenceDiagram
+    participant In as transport.input
+    participant STT
+    participant UA as user_agg
+    participant LLM
+    participant SA as sentence_agg
+    participant TTS
+    participant Out as transport.output
+    participant AA as assistant_agg
+    In->>STT: InputAudioRawFrame* (user speaking)
+    STT-->>UA: TranscriptionFrame(final=False)*
+    In->>STT: UserStoppedSpeakingFrame
+    STT->>STT: finalize()  (TTFB clock starts)
+    STT-->>UA: TranscriptionFrame(final=True)
+    UA->>LLM: LLMContextFrame (user message appended)
+    LLM->>SA: LLMFullResponseStart, TextFrame (tokens)…
+    SA->>TTS: TextFrame (sentence 1)
+    TTS->>Out: TTSStarted, OutputAudioRawFrame*, TTSTextFrame(s1)
+    Out->>AA: BotStartedSpeaking (first chunk written)
+    Out->>AA: TTSTextFrame(s1) (after s1's audio played)
+    LLM->>SA: …, LLMFullResponseEnd
+    TTS->>Out: … TTSTextFrame(sN), TTSStopped, LLMFullResponseEnd
+    Out->>AA: TTSTextFrame(sN), TTSStopped, LLMFullResponseEnd
+    AA->>AA: context.add_assistant(s1 … sN)
+```
+
+### 20.2 Barge-in while the bot is speaking
+```mermaid
+sequenceDiagram
+    participant In as transport.input
+    participant LLM
+    participant TTS
+    participant Out as transport.output
+    participant AA as assistant_agg
+    Note over Out: playing s2; s3 audio + TTSTextFrame(s3) queued
+    In->>LLM: UserStartedSpeaking, InterruptionFrame (system lane)
+    LLM->>LLM: flush on arrival, cancel stream, hook, restart
+    LLM->>TTS: InterruptionFrame
+    TTS->>TTS: cancel synthesize(), reset WS connection
+    TTS->>Out: InterruptionFrame
+    Out->>Out: drop playback queue (s2 rest, s3), clear device buffer
+    Out->>AA: BotStoppedSpeaking, InterruptionFrame
+    AA->>AA: commit "s1" (only fully played sentences)
+```
+
+## 21. Edge cases (Phase 2)
+
+| Case | Behaviour |
+|---|---|
+| Final transcript arrives after `UserStoppedSpeaking` | Normal case: the commit waits for it (`_interim_pending`) or for `transcript_timeout`. |
+| `UserStoppedSpeaking` arrives after the final | `_maybe_commit` runs on the stop frame. Both orders are tested. |
+| No final transcript (STT silent) | The timer commits the last interim; if there is none, nothing is committed and no LLM call is made. |
+| User resumes before the commit | `UserStartedSpeaking` cancels the timer; the same turn continues. |
+| Interruption with no bot audio playing | Every stage flushes (cheap) and the assistant aggregator commits nothing. Phase 3 refines this (D17). |
+| Sentence longer than 500 characters | TTS splits it on whitespace into several `text` messages before the `flush`. |
+| TTS returns a different sample rate | The output transport resamples (`StreamResampler` per rate). |
+| WebSocket drops mid-turn | Reconnect with backoff. The in-flight sentence fails, giving a non-fatal `ErrorFrame`. After `max_retries`, a fatal error cancels the task. |
+| Sarvam credit exhausted (402) / Groq rate-limited (429) | A non-fatal `ErrorFrame` with the provider's message; the turn produces no audio. |
+| Device underrun (TTS slower than real time) | The callback plays silence; the player resets `_next` so it doesn't burst. |
+| `EndFrame` while the bot is speaking | The output transport plays out its queue, then forwards `EndFrame`. |
+
+## 22. Configuration
+
+`.env.example` (committed) lists `DEEPGRAM_API_KEY`, `GROQ_API_KEY`, `SARVAM_API_KEY`, `LLM_BASE_URL=https://api.groq.com/openai/v1`, `LLM_MODEL`, `SARVAM_MODEL=bulbul:v3`, `SARVAM_SPEAKER`, `VAD_STOP_SECS=0.6`. Only `examples/` read it.
+
+## 23. Test plan (one PR per item)
+
+| PR | Tests |
+|---|---|
+| 1. Audio utilities | PCM round-trip and clipping; `rms` of known signals; the resampler keeps a sine's frequency (FFT peak) across 16k↔24k↔48k; streaming in chunks equals one-shot within tolerance (no boundary clicks); chunker sizes, remainder and padding |
+| 2. BaseTransport + MemoryTransport | refcounted connect/disconnect; input → 20 ms frames at the pipeline rate; output re-chunking; real-time pacing with `FakeClock`; BotStarted/Stopped both directions; text forwarded only after its audio; interruption drops queued audio and text and emits BotStopped; `EndFrame` drains |
+| 3. LocalAudioTransport | unit: a fake `sounddevice` module injected (callback → `feed_audio`; ring buffer fill/underrun/clear). Manual: `examples/02_loopback.py` |
+| 4. VAD | state machine on synthetic confidence sequences (every transition, start/stop thresholds); Silero on committed WAV fixtures (speech → STARTED…STOPPED; silence and noise → nothing); input transport emits UserStarted + Interruption + UserStopped with `speech_ended_at` |
+| 5. Service bases + MetricsFrame | TTFB measured once per request and reset on interruption; STT/LLM/TTS frame contracts against fake subclasses; metrics handlers on the task; `ReconnectingWebSocket` against a fake server (reconnect, backoff, keepalive, fatal after retries) |
+| 6. Providers | Deepgram, Sarvam: scripted fake WebSocket servers (protocol messages, finalize, completion event, error messages, reset after interruption). OpenAI: `httpx.MockTransport` serving SSE chunks; cancellation closes the response. `@pytest.mark.live` smoke tests for each |
+| 7. Context + aggregators | `LLMContext` merging; user aggregator in both arrival orders, timer fallback, resume; sentence splitting table (abbreviations, decimals, quotes, ellipsis, end flush); assistant aggregator commits on End and partially on Interruption |
+| 8. Voice bot example | `examples/03_voice_bot.py --memory input.wav` runs end-to-end against fake services in `tests/test_examples.py`; live run is manual |
+
+## 24. Tooling changes
+
+- `pyproject.toml`:
+  - extras as in §12;
+  - pytest markers `live` (registered) and `addopts = "-m 'not live'"`;
+  - pyright strict paths as in §12.
+- CI: unchanged commands. `uv sync --all-extras` installs everything except PortAudio, which unit tests never load.
+- `NOTICE`: Silero VAD model attribution (MIT).
