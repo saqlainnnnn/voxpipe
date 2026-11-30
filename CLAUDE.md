@@ -23,7 +23,9 @@ Run all three before every commit. Never move on with red tests or lint.
 - Frames are `@dataclass(kw_only=True)`. They are immutable by convention once pushed.
 - Log with `loguru` only, via `logger.bind(processor=name)`. The library never configures sinks; examples do.
 - Every core component ships with unit tests. Unit tests use no real network or audio. Concurrency tests use `asyncio.Event` gates, never sleep-based timing.
-- Make small, focused commits. Phase 1 order: frames → processor → pipeline → task/runner → tests → example → README/CI.
+- Make small, focused commits.
+- Never push to `main`. Each step gets its own feature branch (stacked on the previous one if that PR is not merged yet). Push only the branch; the maintainer opens, reviews and merges PRs.
+- Examples live in `examples/` and are run as subprocesses by `tests/test_examples.py`. Keep README snippets runnable.
 
 ## Architecture (summary of HLD)
 
@@ -38,6 +40,6 @@ Run all three before every commit. Never move on with red tests or lint.
 
 ## Roadmap
 
-1. Core engine (current phase)
-2. Local voice loop: local audio transport, Silero VAD, Deepgram STT, OpenAI-compatible LLM, Cartesia TTS, context aggregators
+1. Core engine (done)
+2. Local voice loop (next): local audio transport, Silero VAD, Deepgram STT, OpenAI-compatible LLM, Cartesia TTS, context aggregators
 3. Interruptions: barge-in that cancels in-flight LLM/TTS work, flushes queues, stops playback, and keeps only text that was actually spoken in the context
