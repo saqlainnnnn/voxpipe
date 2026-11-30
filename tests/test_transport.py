@@ -6,6 +6,7 @@ import pytest
 
 from tests.audio_helpers import dominant_frequency, sine
 from tests.utils import Capture, FakeClock, harness
+from voxpipe.audio import rms
 from voxpipe.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -104,8 +105,11 @@ async def test_output_resamples_to_the_pipeline_output_rate() -> None:
         await h.send(audio_frame(200, rate=16000, freq=500), TTSStoppedFrame())
         await h.down.wait_for(TTSStoppedFrame)
     out = transport.output_audio()
-    assert len(out) // 2 == pytest.approx(24000 * 0.2, abs=480)
     assert dominant_frequency(out, 24000) == pytest.approx(500, abs=10)
+    # The resampler's filter tail must be flushed, not lost: the signal reaches the very
+    # end of its 200 ms (4800 samples). Zero-padding of the last chunk must not hide a gap.
+    last_10ms = out[2 * 4560 : 2 * 4800]
+    assert rms(last_10ms) > 0.3  # a 0.5-amplitude sine has rms ~0.35
 
 
 async def test_output_is_paced_in_real_time_after_the_prebuffer() -> None:

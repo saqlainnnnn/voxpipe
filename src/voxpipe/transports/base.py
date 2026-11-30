@@ -304,6 +304,14 @@ class BaseOutputTransport(FrameProcessor):
     # ── helpers ────────────────────────────────────────────────────────────
 
     def _flush_tail(self) -> None:
+        """Queue all audio received so far, before a non-audio frame is queued behind it.
+
+        Resampler filters hold back a few ms of audio until more input arrives; at the
+        end of an utterance that tail must be flushed or it would never play.
+        """
+        for resampler in self._resamplers.values():
+            for chunk in self._chunker.push(resampler.flush()):
+                self._playback.put_nowait(chunk)
         if (tail := self._chunker.flush(pad=True)) is not None:
             self._playback.put_nowait(tail)
 
