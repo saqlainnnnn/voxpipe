@@ -2,6 +2,8 @@ import pytest
 
 from voxpipe.frames import (
     AudioRawFrame,
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     ControlFrame,
     DataFrame,
@@ -20,6 +22,7 @@ from voxpipe.frames import (
     TranscriptionFrame,
     TTSStartedFrame,
     TTSStoppedFrame,
+    TTSTextFrame,
     UserStartedSpeakingFrame,
     UserStoppedSpeakingFrame,
 )
@@ -57,6 +60,9 @@ def test_base_fields_are_keyword_only_and_settable() -> None:
         (InterruptionFrame(), SystemFrame),
         (UserStartedSpeakingFrame(), SystemFrame),
         (UserStoppedSpeakingFrame(), SystemFrame),
+        (BotStartedSpeakingFrame(), SystemFrame),
+        (BotStoppedSpeakingFrame(), SystemFrame),
+        (TTSTextFrame("spoken"), DataFrame),
         (TextFrame("t"), DataFrame),
         (TranscriptionFrame("t"), DataFrame),
         (InputAudioRawFrame(b"\x00\x00", sample_rate=16000), DataFrame),
@@ -74,6 +80,11 @@ def test_frame_family(frame: Frame, family: type[Frame]) -> None:
     families = {SystemFrame, DataFrame, ControlFrame}
     assert isinstance(frame, family)
     assert not any(isinstance(frame, other) for other in families - {family})
+
+
+def test_tts_text_is_not_a_text_frame() -> None:
+    # Already-spoken text must never be treated as new text to speak (HLD D16).
+    assert not isinstance(TTSTextFrame("hello"), TextFrame)
 
 
 def test_transcription_is_not_a_text_frame() -> None:

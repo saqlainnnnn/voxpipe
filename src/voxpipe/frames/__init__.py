@@ -15,8 +15,11 @@ from voxpipe.frames.data import (
     OutputAudioRawFrame,
     TextFrame,
     TranscriptionFrame,
+    TTSTextFrame,
 )
 from voxpipe.frames.system import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     CancelFrame,
     ErrorFrame,
     InterruptionFrame,
@@ -27,6 +30,8 @@ from voxpipe.frames.system import (
 
 __all__ = [
     "AudioRawFrame",
+    "BotStartedSpeakingFrame",
+    "BotStoppedSpeakingFrame",
     "CancelFrame",
     "ControlFrame",
     "DataFrame",
@@ -43,6 +48,7 @@ __all__ = [
     "SystemFrame",
     "TTSStartedFrame",
     "TTSStoppedFrame",
+    "TTSTextFrame",
     "TextFrame",
     "TranscriptionFrame",
     "UserStartedSpeakingFrame",

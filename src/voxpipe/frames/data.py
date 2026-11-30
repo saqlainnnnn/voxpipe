@@ -16,6 +16,18 @@ class TextFrame(DataFrame):
 
 
 @dataclass
+class TTSTextFrame(DataFrame):
+    """Text whose synthesized audio precedes this frame in the stream.
+
+    The output transport forwards it only once that audio has played, so whoever
+    receives it downstream knows the text was actually spoken. Deliberately *not*
+    a ``TextFrame`` subclass: spoken text must never be treated as new text to speak.
+    """
+
+    text: str
+
+
+@dataclass
 class TranscriptionFrame(DataFrame):
     """Text transcribed from user speech.
 

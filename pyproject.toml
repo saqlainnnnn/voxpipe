@@ -40,7 +40,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
 include = ["src", "tests", "examples"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
-strict = ["src/voxpipe/frames", "src/voxpipe/processors", "src/voxpipe/pipeline", "src/voxpipe/audio"]
+strict = ["src/voxpipe/frames", "src/voxpipe/processors", "src/voxpipe/pipeline", "src/voxpipe/audio", "src/voxpipe/transports/base.py", "src/voxpipe/transports/memory.py", "src/voxpipe/utils/clock.py"]
 venvPath = "."
 venv = ".venv"
 

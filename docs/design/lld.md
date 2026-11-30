@@ -600,14 +600,22 @@ class TransportParams:
     output_prebuffer_ms: int = 60          # how far playback runs ahead of real time
 
 class BaseTransport(ABC):
-    def __init__(self, params: TransportParams, *, clock: Clock | None = None) -> None
+    def __init__(self, params: TransportParams | None = None, *,
+                 clock: Clock | None = None, name: str | None = None) -> None
     def input(self) -> BaseInputTransport        # created once, cached
     def output(self) -> BaseOutputTransport      # created once, cached
-    # connection lifecycle, refcounted across input/output:
-    async def _acquire(self, start: StartFrame) -> None   # first caller → connect()
-    async def _release(self) -> None                     # last caller  → disconnect()
-    @abstractmethod async def connect(self, start: StartFrame) -> None
+    clock: Clock                                 # LoopClock unless injected
+
+    # shared connection, refcounted by holder (idempotent, guarded by an asyncio.Lock):
+    async def attach(self, holder: FrameProcessor, start: StartFrame) -> None  # first → connect()
+    async def detach(self, holder: FrameProcessor) -> None                     # last  → disconnect()
+
+    # the only methods a concrete transport implements:
+    @abstractmethod async def connect(self, start: StartFrame) -> None   # feed captured audio to
+                                                                          # self.input().feed_audio
     @abstractmethod async def disconnect(self) -> None
+    @abstractmethod async def write_audio(self, chunk: bytes) -> None    # one 20 ms chunk, out rate
+    @abstractmethod async def clear_audio(self) -> None                  # drop unplayed device audio
 ```
 
 ### 16.1 BaseInputTransport (has lanes)
@@ -617,7 +625,7 @@ class BaseInputTransport(FrameProcessor):
     # called by the concrete transport, from the event loop (never from a device thread):
     def feed_audio(self, audio: bytes, sample_rate: int) -> None    # non-blocking enqueue
 
-    on_start:  transport._acquire(); resampler(in_rate → audio_in_sample_rate);
+    on_start:  transport.attach(self, start); resampler(in_rate → audio_in_sample_rate);
                chunker(20 ms); start _input_task
     _input_task loop:
         audio = await _raw.get(); audio = resampler.process(audio)
@@ -627,7 +635,9 @@ class BaseInputTransport(FrameProcessor):
     _on_vad_event(STARTED): push UserStartedSpeakingFrame;
                             if start.allow_interruptions: push InterruptionFrame      (D17)
     _on_vad_event(STOPPED): push UserStoppedSpeakingFrame(speech_ended_at=…)
-    on_stop / on_cancel: stop _input_task; transport._release()
+    on_stop:   stop accepting; let _input_task process everything already fed (None
+               sentinel), then transport.detach()      (graceful: no captured audio lost)
+    on_cancel / cleanup: cancel _input_task; transport.detach()
 ```
 
 VAD events are pushed **before** the audio chunk that completed them, and the `InterruptionFrame` right after `UserStartedSpeakingFrame`.
@@ -637,10 +647,7 @@ VAD events are pushed **before** the audio chunk that completed them, and the `I
 ```python
 type _Item = bytes | tuple[Frame, FrameDirection]     # 20 ms chunk, or a frame to forward
 
-class BaseOutputTransport(FrameProcessor):
-    @abstractmethod async def write_audio(self, chunk: bytes) -> None   # must not block long
-    @abstractmethod async def clear_audio(self) -> None                 # drop device buffer
-
+class BaseOutputTransport(FrameProcessor):       # concrete; calls transport.write_audio/clear_audio
     process_frame(frame, direction):
         UPSTREAM            → push_frame(frame, UPSTREAM)              (never queued)
         OutputAudioRawFrame → for c in chunker.push(resample(frame)): _playback.put(c)
@@ -660,11 +667,12 @@ class BaseOutputTransport(FrameProcessor):
     on_cancel: cancel _player; clear_audio()
 ```
 
-`CHUNK` = 0.02 s. With `prebuffer = 60 ms`, the device ring buffer holds ≈ 3 chunks.
+`CHUNK` = 0.02 s. With `prebuffer = 60 ms`, playback writes the current chunk plus up to 60 ms ahead (4 chunks at a time), so the device ring buffer holds ≤ 80 ms. That is the most an interruption can leave playing before `clear_audio()` takes effect.
 
 ### 16.3 MemoryTransport
 
-- `feed_input(audio: bytes, sample_rate: int)`: queues audio for the input side.
+- `feed_input(audio: bytes, sample_rate: int = 16000)`: queues audio for the input side.
+- `connect_calls`, `disconnect_calls`, `clear_calls`, `chunks_written` (sizes): for assertions.
 - `output_audio() -> bytes`: everything written so far.
 - `written_at: list[float]`: clock time of each write, so tests can assert real-time pacing with `FakeClock`.
 

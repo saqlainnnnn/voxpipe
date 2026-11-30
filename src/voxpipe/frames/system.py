@@ -44,3 +44,13 @@ class UserStartedSpeakingFrame(SystemFrame):
 @dataclass
 class UserStoppedSpeakingFrame(SystemFrame):
     """The user stopped speaking."""
+
+
+@dataclass
+class BotStartedSpeakingFrame(SystemFrame):
+    """The output transport started playing bot audio. Pushed both up- and downstream."""
+
+
+@dataclass
+class BotStoppedSpeakingFrame(SystemFrame):
+    """The output transport stopped playing bot audio. Pushed both up- and downstream."""

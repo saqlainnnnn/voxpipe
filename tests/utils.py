@@ -139,3 +139,28 @@ async def run_test(
     assert [type(f) for f in down] == list(expected_down), "downstream frames differ"
     assert [type(f) for f in up] == list(expected_up), "upstream frames differ"
     return down, up
+
+
+class FakeClock:
+    """Virtual time for pacing tests: ``sleep_until`` jumps time forward instantly.
+
+    With ``gated=True``, any sleep into the future blocks until ``release`` is set,
+    which freezes a paced producer mid-stream; ``blocked`` is set while it waits.
+    """
+
+    def __init__(self, *, start: float = 100.0, gated: bool = False) -> None:
+        self.t = start
+        self.gated = gated
+        self.blocked = asyncio.Event()
+        self.release = asyncio.Event()
+
+    def now(self) -> float:
+        return self.t
+
+    async def sleep_until(self, deadline: float) -> None:
+        if deadline > self.t:
+            if self.gated:
+                self.blocked.set()
+                await self.release.wait()
+            self.t = deadline
+        await asyncio.sleep(0)
