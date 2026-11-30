@@ -27,6 +27,7 @@ from voxpipe.frames import (
     SystemFrame,
 )
 from voxpipe.utils.ids import next_id
+from voxpipe.utils.tasks import cancel_and_wait
 
 
 class FrameDirection(enum.Enum):
@@ -125,8 +126,8 @@ class FrameProcessor:
         """Cancel both lanes and wait for them to finish. Idempotent."""
         if self._state is ProcessorState.CLOSED:
             return
-        await _cancel_and_wait(self._data_task)
-        await _cancel_and_wait(self._system_task)
+        await cancel_and_wait(self._data_task)
+        await cancel_and_wait(self._system_task)
         self._data_task = self._system_task = None
         self._state = ProcessorState.CLOSED
         self._log.debug("cleanup")
@@ -217,7 +218,7 @@ class FrameProcessor:
         await self.push_frame(frame, direction)
 
     async def _handle_cancel(self, frame: CancelFrame, direction: FrameDirection) -> None:
-        await _cancel_and_wait(self._data_task)
+        await cancel_and_wait(self._data_task)
         self._data_task = None
         self._data_queue = asyncio.Queue()
         self._state = ProcessorState.CANCELLED
@@ -229,7 +230,7 @@ class FrameProcessor:
         self, frame: InterruptionFrame, direction: FrameDirection
     ) -> None:
         if self._state is ProcessorState.RUNNING:
-            await _cancel_and_wait(self._data_task)
+            await cancel_and_wait(self._data_task)
             kept = [item for item in _drain(self._data_queue) if isinstance(item[0], EndFrame)]
             self._data_queue = asyncio.Queue()
             for item in kept:  # losing EndFrame would make graceful stop hang
@@ -289,19 +290,6 @@ class PassThroughProcessor(FrameProcessor):
     async def route(self, frame: Frame, direction: FrameDirection) -> None:
         """Decide where ``frame`` goes. The default forwards it in its direction."""
         await self.push_frame(frame, direction)
-
-
-async def _cancel_and_wait(task: asyncio.Task[None] | None) -> None:
-    """Cancel ``task`` and wait for it, without swallowing our own cancellation."""
-    if task is None or task.done():
-        return
-    task.cancel()
-    try:
-        await task
-    except asyncio.CancelledError:
-        current = asyncio.current_task()
-        if current is not None and current.cancelling():
-            raise
 
 
 def _drain(queue: asyncio.Queue[_QueueItem]) -> list[_QueueItem]:
