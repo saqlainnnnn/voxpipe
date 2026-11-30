@@ -1,6 +1,6 @@
 # voxpipe — Low-Level Design (Phases 1–2)
 
-> Status: Part I (Phase 1) **Accepted** · Part II (Phase 2, §12–§24) **Draft for review**.
+> Status: Part I (Phase 1) **Accepted** · Part II (Phase 2, §12–§24) **Accepted**.
 > Read [hld.md](hld.md) first. Decision IDs (D1…) refer to HLD §6 and §23.
 
 # Part I — Core engine (Phase 1)

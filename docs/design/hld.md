@@ -1,6 +1,6 @@
 # voxpipe — High-Level Design (through Phase 2)
 
-> Status: Phase 1 **Accepted** · Phase 2 (Part II, §11–§23) **Draft for review**.
+> Status: Phase 1 **Accepted** · Phase 2 (Part II, §11–§23) **Accepted** (latency to be validated at demo time).
 > Part I covers the core engine (Phase 1). Part II covers the local voice loop (Phase 2), with notes for Phase 3.
 > Companion: [lld.md](lld.md) for class-level detail.
 
@@ -354,7 +354,7 @@ Target: **perceived latency ≤ 1.5 s** (end of speech → first bot audio). Typ
 | D12 | **Spoken text is tracked by position, not by time.** `TTSTextFrame`s ride in the output transport's playback queue behind their audio and are forwarded only once it has played. | Estimate the played duration from timestamps; word-timestamp alignment. | It is exact at sentence granularity, provider-agnostic, and needs no clocks. Finer granularity is a Phase 3 refinement that plugs into the same place. |
 | D13 | **Output pacing uses the event-loop clock, plus a small device ring buffer.** | Blocking device writes; the device callback pulling straight from the playback queue. | The pacing then works the same for every transport (memory, local, later network) and is testable with a fake clock. The ring buffer (a few chunks) absorbs jitter between the loop clock and the device clock. |
 | D14 | **The Silero ONNX model is vendored** in the package (~2 MB, MIT). | Download on first use; the `silero-vad` pip package. | Tests and the first run need no network. The pip package pulls in PyTorch, which is far too heavy for a CPU-only project. |
-| D15 | **`stop_secs` defaults to 0.6 s** (spec suggested ~0.8). | 0.8 s. | At 0.8 s the perceived-latency budget is ≈ 1.75 s, over the 1.5 s target (§19). Tunable; both latency numbers are logged. **Needs sign-off.** |
+| D15 | **`stop_secs` defaults to 0.6 s** (spec suggested ~0.8). | 0.8 s. | At 0.8 s the perceived-latency budget is ≈ 1.75 s, over the 1.5 s target (§19). Tunable; both latency numbers are logged. **Accepted.** |
 | D16 | `TTSTextFrame` is a **sibling** of `TextFrame`. | Subclass. | Same reasoning as D7: nothing that handles `TextFrame` (a second TTS, the sentence aggregator) may treat already-spoken text as new input. |
 | D17 | Phase 2 **interrupts on every user speech start** (if `allow_interruptions`). | Only while the bot is speaking. | It is the simplest rule that is always *safe*. Phase 3 replaces it with smarter rules; the plumbing stays the same. |
 | D18 | `BotStarted/StoppedSpeakingFrame` and `MetricsFrame` are **system frames**. | Data frames. | They report state *now*. They must not be stuck behind queued audio, or be deleted by an interruption flush. |
