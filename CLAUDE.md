@@ -33,6 +33,9 @@ Run all three before every commit. Never move on with red tests or lint.
 - **Each FrameProcessor has two lanes**, each with its own queue and task. The system task handles lifecycle frames and is the only thing that cancels the data task.
 - **Lifecycle belongs to the framework.** Start, End, Cancel and Interruption frames never reach `process_frame`. Subclasses override the hooks `on_start`, `on_stop`, `on_cancel` and `on_interruption`, and the framework forwards lifecycle frames itself. `process_frame` passes frames through by default.
 - **Graceful stop:** `EndFrame` travels on the data lane, so it drains everything queued before it. An interruption flush keeps a queued `EndFrame`.
+- **Interruption:** the data queue is flushed synchronously in `queue_frame` (only frames queued *before* the interruption are dropped). The system lane then cancels the in-flight frame, runs `on_interruption`, and only then restarts the data lane. See LLD invariant I7 before touching this code.
+- **Backpressure** comes from the output transport's real-time pacing; queues are unbounded on purpose (HLD D6).
+- **Error handlers** run as background tasks, never inline in a system lane.
 - **Errors:** an exception in `process_frame` or a hook is logged and pushed upstream as an `ErrorFrame`. It never kills a lane. `fatal=True` makes the task cancel.
 - **Routing adds no queues:** `Pipeline`, its internal source and sink, and the task's source and sink are pass-through routers with no lanes, so nesting is free.
 - **PipelineTask:** sends `StartFrame` first, then forwards queued frames. It finishes when `EndFrame` or `CancelFrame` reaches its sink, or when the cancel timeout expires. `run()` does not raise on a fatal error; read `task.errors` instead.

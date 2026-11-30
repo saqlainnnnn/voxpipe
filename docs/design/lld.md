@@ -120,7 +120,7 @@ class FrameProcessor:
     async def on_start(self, frame: StartFrame) -> None          # default: no-op
     async def on_stop(self, frame: EndFrame) -> None             # default: no-op; may push final frames
     async def on_cancel(self, frame: CancelFrame) -> None        # default: no-op
-    async def on_interruption(self, frame: InterruptionFrame) -> None  # default: no-op (queue already flushed)
+    async def on_interruption(self, frame: InterruptionFrame) -> None  # default: no-op; runs after the flush, before new data
 ```
 
 Lifecycle frames (`StartFrame`, `EndFrame`, `CancelFrame`, `InterruptionFrame`) **never reach `process_frame`** (D3). All other system frames (`ErrorFrame`, `UserStarted/StoppedSpeakingFrame`) do, on the system lane.
@@ -134,6 +134,7 @@ _system_queue: asyncio.Queue[_Item]
 _data_queue:   asyncio.Queue[_Item]
 _system_task:  asyncio.Task[None] | None
 _data_task:    asyncio.Task[None] | None
+_pending_interruptions: int                # begun in queue_frame, not yet handled
 _log = logger.bind(processor=self.name)
 ```
 
@@ -144,8 +145,16 @@ async def queue_frame(frame, direction):
     is_system = isinstance(frame, SystemFrame)
     if state is CLOSED or (state in (STOPPED, CANCELLED) and not is_system):
         log.debug("dropping {} in state {}", frame.name, state); return
+    if isinstance(frame, InterruptionFrame) and state is RUNNING:
+        _begin_interruption()                     # synchronous: before any later frame queues
     lane = _system_queue if is_system else _data_queue
     lane.put_nowait((frame, direction))
+
+def _begin_interruption():                        # runs in the *sender's* task
+    _pending_interruptions += 1
+    if _data_task is not current_task(): _data_task.cancel()   # request only; takes nothing new
+    kept = [i for i in _drain(_data_queue) if isinstance(i[0], EndFrame)]
+    for item in kept: _data_queue.put_nowait(item)             # EndFrame survives (else stop hangs)
 
 async def push_frame(frame, direction):
     target = _next if direction is DOWNSTREAM else _prev
@@ -180,13 +189,12 @@ async def _handle_cancel(frame, direction):
     await push_frame(frame, direction)
 
 async def _handle_interruption(frame, direction):
-    if state is RUNNING:
-        await _cancel_data_task()
-        kept = [i for i in _drain(_data_queue) if isinstance(i[0], EndFrame)]
-        _data_queue = asyncio.Queue()       # discard queued data/control …
-        for item in kept: _data_queue.put_nowait(item)   # … except EndFrame (else stop hangs)
-        _data_task = create_task(_data_loop())
-        await _safe(on_interruption, frame)
+    if _pending_interruptions:                    # i.e. it arrived while RUNNING
+        _pending_interruptions -= 1
+        await cancel_and_wait(_data_task)         # the in-flight frame
+        await _safe(on_interruption, frame)       # BEFORE new data runs
+        if not _pending_interruptions and state is RUNNING:
+            _data_task = create_task(_data_loop())  # only the last pending one restarts
     await push_frame(frame, direction)
 
 # ── data lane ─────────────────────────────────────────────
@@ -214,7 +222,11 @@ async def _safe(fn, *args):
 ### 3.5 Invariants
 - I1. Data/control frames are passed to `process_frame` in arrival order, one at a time.
 - I2. A system frame is never blocked behind a data frame (separate lane + task).
-- I3. `_cancel_data_task()` is only ever called from the system task, so it never cancels the task running it.
+- I3. Only the system task *awaits* the data task's cancellation. `queue_frame` may *request* it (`task.cancel()`, which does not wait), and skips even that if it is running inside the data task itself, so no task ever waits on itself.
+- I7. An `InterruptionFrame` drops exactly the data/control frames queued before it (except `EndFrame`). Frames queued after it are processed, after `on_interruption` returns. Three mechanisms make this hold:
+  - the flush happens in `queue_frame`, at arrival;
+  - the old data task is told to stop at arrival, so it cannot finish a stale frame or start a fresh one that the handler would then cancel;
+  - `_pending_interruptions`: with several interruptions in flight, only the handler of the last one restarts the lane. An earlier handler restarting it could let the lane start a frame that a later interruption then cancels, if that earlier handler suspends while forwarding.
 - I4. No lane task outlives `cleanup()`. `utils.tasks.cancel_and_wait` re-raises `CancelledError` only if the *caller* was cancelled **during** the wait (`current_task().cancelling()` grew). Comparing against the count before the wait matters: `PipelineTask.run()` handles its own cancellation and then cleans up; a plain `cancelling() > 0` check would abort that cleanup halfway.
 - I6. The system lane lives from `setup()` to `cleanup()`. After STOPPED/CANCELLED it only forwards, so errors from processors further down still reach the task and a late `CancelFrame` still reaches a stuck processor.
 - I5. A lane never dies from an `Exception`; only `CancelledError` ends it.
@@ -297,10 +309,15 @@ async def cancel():
     try: async with asyncio.timeout(cancel_timeout): await _done.wait()
     except TimeoutError: log.warning("cancel timed out; forcing cleanup"); _done.set()
 
-async def _on_error(frame):
-    errors.append(frame); for h in handlers: await h(frame)  (handler exceptions logged)
-    if frame.fatal: create_task(cancel())   # NOT awaited: we are inside a processor's system
-                                            # lane, and the CancelFrame must pass through it
+async def _on_error(frame):                # runs inside some processor's system lane
+    errors.append(frame)
+    for h in handlers: _spawn(_run_handler(h, frame))   # background: a slow handler must not
+                                                        # hold that lane (exceptions logged)
+    if frame.fatal: _spawn(cancel())         # NOT awaited: the CancelFrame must pass through
+                                             # this same lane
+
+# run() → finally: _drain_background(): asyncio.wait(pending, timeout=cancel_timeout),
+#                  then cancel whatever is still running
 ```
 
 Frames queued before `run()` sit in `_input_queue`; StartFrame is pushed directly so it always arrives first.
@@ -358,11 +375,14 @@ sequenceDiagram
     participant P as Processor
     participant D as Downstream
     Note over P: data task busy on frame 1, frames 2..n queued
-    U->>P: InterruptionFrame (system lane)
-    P->>P: cancel data task (frame 1 aborted)
-    P->>P: replace data queue (2..n discarded)
-    P->>P: restart data task, on_interruption()
+    U->>P: queue_frame(InterruptionFrame)
+    Note over P: synchronously: drop 2..n (keep EndFrame),<br/>request data-task cancel, pending += 1
+    U->>P: queue_frame(TextFrame "fresh")  (kept)
+    P->>P: system lane: await frame 1 cancelled
+    P->>P: on_interruption()
+    P->>P: restart data task (pending == 0)
     P->>D: InterruptionFrame
+    P->>D: TextFrame "fresh"
 ```
 
 ### 7.4 Error
@@ -391,6 +411,9 @@ sequenceDiagram
 | `on_start` raises | Fatal `ErrorFrame` upstream; processor stays READY; task cancels. |
 | Interruption before start / after stop | Just forwarded. |
 | Interruption while EndFrame is queued | EndFrame survives the flush and is re-queued, so graceful stop still completes. |
+| Frame queued right after an interruption, before the system lane runs | Kept and processed after `on_interruption` (I7). |
+| Several interruptions back to back | Each flushes what was queued before it; only the last handler restarts the data lane (I7). |
+| `on_interruption` is slow | New data waits: the data lane restarts only after the hook returns. |
 | Interruption while data task is in `on_stop` | Not possible to lose EndFrame: once `on_stop` starts, state is set to `STOPPING` and interruptions only forward. |
 | `cancel()` called twice / after finish | No-op. |
 | CancelFrame never reaches sink (stuck processor) | `cancel_timeout` → forced cleanup. |
@@ -424,9 +447,9 @@ Wiring: `PipelineTask(Pipeline([before, processor, after]))`, where `before`/`af
 |---|---|
 | `test_frames.py` | unique increasing ids; `name` format; family membership of every frame; audio length validation; `TranscriptionFrame` not a `TextFrame` |
 | `test_frame_processor.py` | link chaining + double-link error; **ordering preserved**; **upstream propagation**; **system frames overtake queued data** (gate processor blocked on `Event`); **EndFrame drains then stops**; **CancelFrame stops immediately** (queued data never processed); frames after stop dropped; **error → ErrorFrame upstream** and lane survives |
-| `test_interruptions.py` | **interruption clears the queue**; in-flight frame cancelled; `on_interruption` hook called; processor keeps working after |
+| `test_interruptions.py` | A → B chain: frame sent right after an interruption survives (regression); before-dropped/after-kept; back-to-back interruptions; hook runs before new data; in-flight frame finishing after the interruption is not pushed; only the last pending interruption restarts the lane. Each I7 mechanism has a test that fails without it. |
 | `test_pipeline.py` | routing both directions; **nested pipelines**; empty pipeline; no extra tasks created by routers |
-| `test_pipeline_task.py` | StartFrame first even if frames queued before `run`; `stop_when_done`; `cancel`; cancel timeout; fatal error cancels; error handlers called; `run()` cancelled externally |
+| `test_pipeline_task.py` | StartFrame first even if frames queued before `run`; `stop_when_done`; `cancel`; cancel timeout; fatal error cancels; error handlers called; a slow handler does not block later system frames; pending handlers finish before `run()` returns; `run()` cancelled externally |
 | `test_runner.py` | SIGINT/SIGTERM to own pid → task cancelled; previous handlers restored; `handle_signals=False`; second signal → `KeyboardInterrupt` (skipped on Windows) |
 | `test_tasks_utils.py` | `cancel_and_wait`, incl. the earlier-cancellation regression |
 | `test_run_test.py` | the harness itself catches wrong sequences |
