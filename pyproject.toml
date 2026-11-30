@@ -5,7 +5,11 @@ description = "A from-scratch asyncio framework for real-time voice AI agents."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "MIT" }
-dependencies = ["loguru>=0.7"]
+dependencies = [
+    "loguru>=0.7",
+    "numpy>=2.5.5",
+    "soxr>=1.2.0",
+]
 
 [dependency-groups]
 dev = [
@@ -36,7 +40,7 @@ select = ["E", "F", "I", "B", "UP", "SIM", "ASYNC", "RUF"]
 include = ["src", "tests", "examples"]
 pythonVersion = "3.12"
 typeCheckingMode = "standard"
-strict = ["src/voxpipe/frames", "src/voxpipe/processors", "src/voxpipe/pipeline"]
+strict = ["src/voxpipe/frames", "src/voxpipe/processors", "src/voxpipe/pipeline", "src/voxpipe/audio"]
 venvPath = "."
 venv = ".venv"
 
