@@ -651,8 +651,9 @@ class BaseOutputTransport(FrameProcessor):       # concrete; calls transport.wri
     process_frame(frame, direction):
         UPSTREAM            → push_frame(frame, UPSTREAM)              (never queued)
         OutputAudioRawFrame → for c in chunker.push(resample(frame)): _playback.put(c)
-        other data/control  → if (tail := chunker.flush(pad=True)): _playback.put(tail)
-                              _playback.put((frame, direction))
+        other data/control  → _flush_tail(): resampler.flush() for every resampler (its filter
+                              holds back ~25 ms that would otherwise never play), then the
+                              chunker's padded remainder; then _playback.put((frame, direction))
     _player loop:
         item = await _playback.get()
         chunk  → if not _speaking: _speaking = True; push BotStarted ↑↓; _next = clock.now()
@@ -678,7 +679,11 @@ class BaseOutputTransport(FrameProcessor):       # concrete; calls transport.wri
 
 ### 16.4 LocalAudioTransport
 
-`LocalAudioTransport(params, *, input_device=None, output_device=None, device_rate=None)`.
+`LocalAudioTransport(params, *, input_device=None, output_device=None, device_rate=None, sounddevice_module=None)`.
+
+- `device_rate` defaults to the pipeline's **output** rate, so playback needs no resampling (PortAudio/PulseAudio convert for the hardware). Input is resampled to 16 kHz by the base input transport.
+- If `device_rate` differs, `write_audio` resamples with soxr `QQ` (≈0.1 ms held back). The default `HQ` holds back ≈25 ms, and `write_audio` has no end-of-stream signal to flush it, so the end of every reply would be cut.
+- `sounddevice_module` injects a fake in unit tests.
 
 - `connect` opens one `sounddevice.RawStream` (duplex, int16, mono, blocksize = 20 ms at the device rate).
 - The callback runs on the PortAudio thread and does two things:

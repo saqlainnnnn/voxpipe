@@ -36,3 +36,11 @@ def test_echo_verbose_logs_lifecycle_to_stderr_only() -> None:
     assert result.stdout.splitlines() == ["echo: HI"]
     assert "started" in result.stderr
     assert "stopped" in result.stderr
+
+
+def test_loopback_help_runs_without_portaudio() -> None:
+    # The real loopback needs a microphone; here we only check the script loads and
+    # parses its arguments without importing sounddevice.
+    result = run_example("02_loopback.py", "--help")
+    assert result.returncode == 0, result.stderr
+    assert "--list-devices" in result.stdout

@@ -11,6 +11,11 @@ dependencies = [
     "soxr>=1.2.0",
 ]
 
+[project.optional-dependencies]
+local = [
+    "sounddevice>=0.5",
+]
+
 [dependency-groups]
 dev = [
     "pyright>=1.1.390",
